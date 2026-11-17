@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Dilar"
-    versionCode = 16
+    versionCode = 21
     contentWarning = ContentWarning.SAFE
     libVersion = "1.6"
 
@@ -15,8 +15,4 @@ keiyoushi {
         baseUrl = "https://dilar.tube"
         versionId = 2
     }
-}
-
-dependencies {
-    implementation(project(":lib:secretstream"))
 }
