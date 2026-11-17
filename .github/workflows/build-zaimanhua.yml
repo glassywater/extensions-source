@@ -91,18 +91,20 @@ jobs:
         if: steps.decide.outputs.build == 'true'
         uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
         with:
-          java-version: 17
+          java-version: 25
           distribution: temurin
 
       - name: Set up Gradle
         if: steps.decide.outputs.build == 'true'
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
 
-      - name: Build Zaimanhua debug APK
+      # release 构建：仓库没有 signingkey.jks 时上游会回退到 debug 签名，APK 签名不变；
+      # 同时产出给 Suwayomi 等 JVM 端用的扩展 jar（上游 CreateExtensionJarTask）
+      - name: Build Zaimanhua release APK + JVM jar
         if: steps.decide.outputs.build == 'true'
-        run: ./gradlew :src:zh:zaimanhua:assembleDebug --stacktrace
+        run: ./gradlew :src:zh:zaimanhua:assembleRelease --stacktrace
 
-      - name: Publish raw APK as release asset
+      - name: Publish raw APK and jar as release assets
         if: steps.decide.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -110,18 +112,21 @@ jobs:
           BRANCH_SHA: ${{ steps.merge.outputs.branch_sha }}
         run: |
           set -e
-          APK=$(find . -path '*/build/outputs/apk/debug/*.apk' | head -n 1)
+          APK=$(find src/zh/zaimanhua -path '*/build/outputs/apk/release/*.apk' | head -n 1)
+          JAR=$(find src/zh/zaimanhua -path '*/build/outputs/jar/release/*.jar' | head -n 1)
           test -n "$APK" || { echo "APK not found"; exit 1; }
-          echo "Found APK: $APK"
+          test -n "$JAR" || { echo "jar not found"; exit 1; }
+          echo "Found APK: $APK"; echo "Found jar: $JAR"
           cp "$APK" zaimanhua.apk
+          cp "$JAR" zaimanhua.jar
           NOTES=$(printf '%s\n\n%s\n%s\n%s\n' \
-            "自动构建的 debug 签名 APK（分支 zaimanhua 合并上游 $UPSTREAM_REPO@$UPSTREAM_BRANCH）。直接下载 zaimanhua.apk 安装，无需解压。" \
+            "自动构建的 release 版（debug 签名，分支 zaimanhua 合并上游 $UPSTREAM_REPO@$UPSTREAM_BRANCH）。手机下载 zaimanhua.apk 直接安装；Suwayomi 用 zaimanhua.jar。" \
             "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             "upstream: $UPSTREAM_SHA" \
             "branch: $BRANCH_SHA")
           if gh release view apk -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload apk zaimanhua.apk --clobber -R "$GITHUB_REPOSITORY"
+            gh release upload apk zaimanhua.apk zaimanhua.jar --clobber -R "$GITHUB_REPOSITORY"
             gh release edit apk --notes "$NOTES" -R "$GITHUB_REPOSITORY"
           else
-            gh release create apk zaimanhua.apk -R "$GITHUB_REPOSITORY" --target zaimanhua --title "Zaimanhua debug APK" --notes "$NOTES"
+            gh release create apk zaimanhua.apk zaimanhua.jar -R "$GITHUB_REPOSITORY" --target zaimanhua --title "Zaimanhua APK / jar" --notes "$NOTES"
           fi
