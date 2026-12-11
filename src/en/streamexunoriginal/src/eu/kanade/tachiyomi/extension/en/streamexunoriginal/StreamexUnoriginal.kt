@@ -1,19 +1,17 @@
 package eu.kanade.tachiyomi.extension.en.streamexunoriginal
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -25,9 +23,9 @@ abstract class StreamexUnoriginal : KeiSource() {
 
     private val apiUrl get() = "$baseUrl/api/manga"
 
-    override suspend fun getPopularManga(page: Int) = getList("popular", page)
+    override suspend fun getPopularMangaList(page: Int) = getList("popular", page)
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         if (query.isBlank()) return getList(filters.firstInstance<ListFilter>().value, page)
@@ -48,22 +46,15 @@ abstract class StreamexUnoriginal : KeiSource() {
         return getDetails(id.toString()).apply { initialized = true }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async { if (fetchDetails) getDetails(manga.url) else manga }
-        val chapterList = async {
-            if (fetchChapters) {
-                client.get("$apiUrl/chapters?id=${manga.url}", Fetch.XHR).parseAs<ChaptersDto>().chapters.map { it.toSChapter(manga.url) }
-            } else {
-                chapters
-            }
-        }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) getDetails(manga.url) else manga },
+        chapters = { if (fetchChapters) client.get("$apiUrl/chapters?id=${manga.url}", Fetch.XHR).parseAs<ChaptersDto>().chapters.map { it.toSChapter(manga.url) } else chapters },
+    )
 
     private suspend fun getDetails(id: String) = client.get("$apiUrl/info/$id", Fetch.XHR).parseAs<MediaDto>().toSManga()
 

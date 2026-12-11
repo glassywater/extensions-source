@@ -5,20 +5,18 @@ import eu.kanade.tachiyomi.multisrc.zeistmanga.Status
 import eu.kanade.tachiyomi.multisrc.zeistmanga.ZeistManga
 import eu.kanade.tachiyomi.multisrc.zeistmanga.ZeistMangaDto
 import eu.kanade.tachiyomi.multisrc.zeistmanga.ZeistMangaEntryDto
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
@@ -60,30 +58,23 @@ abstract class HibonBlScanlation : ZeistManga() {
             client.get(seriesUrl, Fetch.XHR).parseAs<ZeistMangaDto>().feed?.entry?.firstOrNull() ?: return null
         }
         if (MANGA_LABEL !in series.labels()) return null
-        return getMangaUpdate(series.toSManga(baseUrl), emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(series.toSManga(baseUrl), emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async {
-            if (fetchDetails) {
-                mangaDetailsParse(client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()).apply { url = manga.url }
-            } else {
-                manga
-            }
-        }
-        val chapterList = async { if (fetchChapters) getChapters(manga.url) else chapters }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) mangaDetailsParse(client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()).apply { url = manga.url } else manga },
+        chapters = { if (fetchChapters) getChapters(manga.url) else chapters },
+    )
 
     override fun mangaDetailsParse(document: Document) = SManga.create().apply {
         val heading = document.selectFirst("h1[itemprop=name]")!!
         title = heading.text()
-        thumbnail_url = document.selectFirst("#post-body .tab-content img")?.absUrl("src")
+        thumbnailUrl = document.selectFirst("#post-body .tab-content img")?.absUrl("src")
         val info = document.select("#extra-info dl").mapNotNull { row ->
             val name = row.selectFirst("dt")?.text()?.removeSuffix(":") ?: return@mapNotNull null
             row.selectFirst("dd")?.text()?.let { name to it }
@@ -93,13 +84,13 @@ abstract class HibonBlScanlation : ZeistManga() {
         genre = document.select("#append-info dt:containsOwn(Genero) + dd a").joinToString { it.text() }.ifEmpty { null }
         val state = document.selectFirst("#append-info dt:containsOwn(Estado) + dd")?.text()
         status = when (state?.lowercase()) {
-            "activo" -> SManga.ONGOING
-            "completado", "one-shot" -> SManga.COMPLETED
-            "pausado" -> SManga.ON_HIATUS
-            "cancelado" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "activo" -> SManga.Status.ONGOING
+            "completado", "one-shot" -> SManga.Status.COMPLETED
+            "pausado" -> SManga.Status.ON_HIATUS
+            "cancelado" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
-        if (state == "One-shot") update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+        if (state == "One-shot") updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
         description = MarkdownDescription.Builder()
             .description(document.selectFirst("#synopsis"))
             .apply { info.filterKeys { it !in CREDITS }.forEach { (name, value) -> field(name, value) } }

@@ -2,19 +2,17 @@ package eu.kanade.tachiyomi.multisrc.duckscans
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -32,10 +30,10 @@ abstract class DuckScans : KeiSource() {
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(ReaderInterceptor())
 
     // The site loads its whole catalogue at once and sorts and filters it itself
-    override suspend fun getPopularManga(page: Int): MangasPage = seriesPage(fetchSeries().sortedByDescending { it.views })
+    override suspend fun getPopularMangaList(page: Int): MangasPage = seriesPage(fetchSeries().sortedByDescending { it.views })
 
     // Same order as the site's latest updates page
-    override suspend fun getLatestUpdates(page: Int): MangasPage = seriesPage(fetchSeries().sortedByDescending { it.lastChapterAt })
+    override suspend fun getLatestMangaList(page: Int): MangasPage = seriesPage(fetchSeries().sortedByDescending { it.lastChapterAt })
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val term = query.trim().lowercase()
@@ -65,44 +63,49 @@ abstract class DuckScans : KeiSource() {
         if (segments.size < 2 || segments[0] != "seri" || segments[1].isEmpty()) return null
 
         val manga = SManga.create().apply { this.url = "/seri/${segments[1]}" }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val slug = manga.url.substringAfterLast('/')
         val from = Fetch.XHR.from(getMangaUrl(manga))
-        val details = if (fetchDetails) {
-            async {
-                val url = apiUrl.newBuilder().addPathSegment("series").addPathSegment(slug).build()
-                client.get(url, from).parseAs<SeriesDetailsDto>().data.toSMangaDetails(baseUrl.toHttpUrl())
-            }
-        } else {
-            null
-        }
-        val chapterList = if (fetchChapters) {
-            async {
-                val url = apiUrl.newBuilder()
-                    .addPathSegment("chapters")
-                    .addQueryParameter("series", slug)
-                    .addQueryParameter("limit", "9999")
-                    .build()
-                val now = Clock.System.now().toEpochMilliseconds()
-                client.get(url, from).parseAs<ChapterListDto>().data.map { it.toSChapter(now) }
-            }
-        } else {
-            null
-        }
 
-        SMangaUpdate(details?.await() ?: manga, chapterList?.await() ?: chapters)
+        return SMangaUpdate(
+            manga = {
+                if (fetchDetails) {
+                    val url = apiUrl.newBuilder().addPathSegment("series").addPathSegment(slug).build()
+                    client.get(url, from).parseAs<SeriesDetailsDto>().data.toSMangaDetails(baseUrl.toHttpUrl())
+                } else {
+                    manga
+                }
+            },
+            chapters = {
+                if (fetchChapters) {
+                    val url = apiUrl.newBuilder()
+                        .addPathSegment("chapters")
+                        .addQueryParameter("series", slug)
+                        .addQueryParameter("limit", "9999")
+                        .build()
+                    val now = Clock.System.now().toEpochMilliseconds()
+                    client.get(url, from).parseAs<ChapterListDto>().data.map { it.toSChapter(now) }
+                } else {
+                    chapters
+                }
+            },
+        )
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = getChapterUrl(chapter)
+        // The chapter API wants the dsv visitor cookie the chapter page sets
+        if (client.cookieJar.loadForRequest(baseUrl.toHttpUrl()).none { it.name == "dsv" }) {
+            client.get(chapterUrl, Fetch.DOCUMENT).close()
+        }
         val (_, series, _, number) = chapterUrl.toHttpUrl().pathSegments
         val url = apiUrl.newBuilder()
             .addPathSegment("chapters")
@@ -112,7 +115,10 @@ abstract class DuckScans : KeiSource() {
             .addQueryParameter("limit", "1")
             .build()
         val data = client.get(url, Fetch.XHR.from(chapterUrl)).parseAs<ChapterListDto>().data.firstOrNull()
-        if (data == null || data.locked) return emptyList()
+        if (data == null) return emptyList()
+        if (data.locked) {
+            throw Exception(data.lockedMessage(Clock.System.now().toEpochMilliseconds()))
+        }
 
         // The reader orders the files by the number at the end of their name
         return data.pages

@@ -1,19 +1,23 @@
 package eu.kanade.tachiyomi.extension.es.manhwashot
 
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import kotlinx.serialization.json.JsonElement
@@ -22,22 +26,26 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 
 @Source
-abstract class ManhwaShot : KeiSource() {
+abstract class ManhwaShot :
+    KeiSource(),
+    ConfigurableSource {
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    private val preferences by getPreferencesLazy()
+
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val document = client.get("$baseUrl/ranking/", Fetch.DOCUMENT).asJsoup()
         // The page holds the week, month and all time rankings, in this order
         val mangas = document.select("div[role=tabpanel]").last()!!.select("a.trx-row").map { row ->
             SManga.create().apply {
                 setUrlWithoutDomain(row.absUrl("href"))
                 title = row.selectFirst(".trx-row-name")!!.text()
-                thumbnail_url = row.selectFirst("img")?.absUrl("src")?.toFullSizeCover()
+                thumbnailUrl = row.selectFirst("img")?.absUrl("src")?.toFullSizeCover()
             }
         }
         return MangasPage(mangas, false)
     }
 
-    override suspend fun getLatestUpdates(page: Int) = getMangaList("$baseUrl/ultimas-actualizaciones/".toHttpUrl(), page)
+    override suspend fun getLatestMangaList(page: Int) = getMangaList("$baseUrl/ultimas-actualizaciones/".toHttpUrl(), page)
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val type = filters.firstInstanceOrNull<TypeFilter>()?.selected
@@ -68,30 +76,31 @@ abstract class ManhwaShot : KeiSource() {
         val slug = url.pathSegments.getOrNull(1)
         if (!url.isSite() || url.pathSegments[0] != "manga" || slug.isNullOrEmpty()) return null
         val manga = SManga.create().apply { this.url = "/manga/$slug/" }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        if (!fetchChapters) return SMangaUpdate(document.toSManga(manga.url), chapters)
         return SMangaUpdate(document.toSManga(manga.url), document.toChapters())
     }
 
     private fun Document.toSManga(path: String) = SManga.create().apply {
         url = path
         title = selectFirst("h1.series-title")!!.text()
-        thumbnail_url = selectFirst(".series-cover img")?.absUrl("src")?.toFullSizeCover()
+        thumbnailUrl = selectFirst(".series-cover img")?.absUrl("src")?.toFullSizeCover()
         genre = select(".series-genres a.genre-tag").joinToString { it.text() }.ifEmpty { null }
         status = when (selectFirst(".series-badges a[href*=estado=]")?.absUrl("href")?.toHttpUrl()?.queryParameter("estado")) {
-            "on-going" -> SManga.ONGOING
-            "end" -> SManga.COMPLETED
-            "on-hold" -> SManga.ON_HIATUS
-            "canceled" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "on-going" -> SManga.Status.ONGOING
+            "end" -> SManga.Status.COMPLETED
+            "on-hold" -> SManga.Status.ON_HIATUS
+            "canceled" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
         val votes = selectFirst(".rate-meta")?.ownText()?.filter(Char::isDigit)?.toIntOrNull() ?: 0
         description = MarkdownDescription.Builder()
@@ -107,20 +116,23 @@ abstract class ManhwaShot : KeiSource() {
         if (rows.isEmpty()) return emptyList()
         // The page shows relative dates only: the chapter list's data has the exact ones, and the lock levels
         val data = extractNextJs<ChapterListDto>()!!
-        return rows.map { row ->
+        val showLocked = preferences.getBoolean(PREF_SHOW_LOCKED, false)
+        return rows.mapNotNull { row ->
             val href = row.absUrl("href")
             val number = href.trimEnd('/').substringAfterLast("capitulo-")
+            val level = data.levelOf(number)?.takeIf { it in LOCK_LEVELS }
+            if (level != null && !showLocked) return@mapNotNull null
             val title = row.selectFirst(".ch-num")!!.ownText()
             SChapter.create().apply {
                 setUrlWithoutDomain(href)
-                name = when (data.levelOf(number)) {
+                name = when (level) {
                     null -> title
                     "vip" -> "🔒 $title (VIP)"
                     "pago" -> "🔒 $title (VIP de pago)"
                     else -> "🔒 $title"
                 }
-                chapter_number = number.toFloatOrNull() ?: -1f
-                date_upload = data.dateOf(number)
+                chapterNumber = number.toFloatOrNull() ?: -1f
+                dateUpload = data.dateOf(number)
             }
         }
     }
@@ -129,6 +141,15 @@ abstract class ManhwaShot : KeiSource() {
         val reader = client.get(getChapterUrl(chapter), rscHeaders, Fetch.XHR).extractNextJs<ReaderDto>()!!
         if (reader.locked) return emptyList()
         return reader.toPages()
+    }
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_SHOW_LOCKED
+            title = "Mostrar capítulos bloqueados"
+            summary = "Muestra con 🔒 los capítulos para usuarios registrados o VIP. Se abren tras iniciar sesión en WebView con una cuenta que pueda leerlos."
+            setDefaultValue(false)
+        }.also(screen::addPreference)
     }
 
     override val supportsFilterFetching = true
@@ -159,7 +180,7 @@ abstract class ManhwaShot : KeiSource() {
                 // A card is either the link itself or holds it in its title
                 setUrlWithoutDomain((card.selectFirst("a.s-card-title") ?: card).absUrl("href"))
                 title = card.selectFirst(".s-card-title")!!.text()
-                thumbnail_url = card.selectFirst("img")?.absUrl("src")?.toFullSizeCover()
+                thumbnailUrl = card.selectFirst("img")?.absUrl("src")?.toFullSizeCover()
             }
         }
         return MangasPage(mangas, document.selectFirst(".pager a.pager-btn:contains(Siguiente)") != null)
@@ -175,4 +196,11 @@ abstract class ManhwaShot : KeiSource() {
         .setQueryParameter("f", "webp")
         .build()
         .toString()
+
+    private companion object {
+        const val PREF_SHOW_LOCKED = "pref_show_locked"
+
+        // Lock levels the site's chapter list shows a badge for
+        val LOCK_LEVELS = setOf("login", "vip", "pago")
+    }
 }

@@ -1,23 +1,21 @@
 package eu.kanade.tachiyomi.extension.tr.seitoon
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.booleanOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.stringOrNull
 import keiyoushi.utils.toJsonElement
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -31,9 +29,9 @@ abstract class Seitoon : KeiSource() {
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor(AssetTokenInterceptor())
 
-    override suspend fun getPopularManga(page: Int): MangasPage = seriesPage(page, seriesUrl().addQueryParameter("sort", "popular").build())
+    override suspend fun getPopularMangaList(page: Int): MangasPage = seriesPage(page, seriesUrl().addQueryParameter("sort", "popular").build())
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = seriesPage(page, seriesUrl().addQueryParameter("sort", "recently_updated").build())
+    override suspend fun getLatestMangaList(page: Int): MangasPage = seriesPage(page, seriesUrl().addQueryParameter("sort", "recently_updated").build())
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = seriesUrl().apply {
@@ -49,27 +47,22 @@ abstract class Seitoon : KeiSource() {
         if (segments.size < 2 || segments[0] !in SERIES_PATHS || segments[1].isEmpty()) return null
 
         val manga = SManga.create().apply { this.url = "/comics/${segments[1]}" }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val slug = manga.url.substringAfterLast('/')
         val from = Fetch.XHR.from(getMangaUrl(manga))
-        val details = if (fetchDetails) {
-            async {
-                client.get(seriesUrl(slug), from).parseAs<SeriesResponse>().data.series.toSMangaDetails(baseUrl.toHttpUrl())
-            }
-        } else {
-            null
-        }
-        val chapterList = if (fetchChapters) async { fetchChapters(slug, from).map { it.toSChapter() } } else null
 
-        SMangaUpdate(details?.await() ?: manga, chapterList?.await() ?: chapters)
+        return SMangaUpdate(
+            manga = { if (fetchDetails) client.get(seriesUrl(slug), from).parseAs<SeriesResponse>().data.series.toSMangaDetails(baseUrl.toHttpUrl()) else manga },
+            chapters = { if (fetchChapters) fetchChapters(slug, from).map { it.toSChapter() } else chapters },
+        )
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {

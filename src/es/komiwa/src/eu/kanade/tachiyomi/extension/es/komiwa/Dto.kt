@@ -1,10 +1,12 @@
 package eu.kanade.tachiyomi.extension.es.komiwa
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.time.Instant
 
 @Serializable
@@ -31,13 +33,8 @@ class CatalogDto(
 )
 
 @Serializable
-class MangaPageDto(
-    val manga: MangaDto,
-    val initialChapters: ChapterListDto,
-)
-
-@Serializable
 class MangaDto(
+    val id: String,
     private val slug: String,
     private val title: String,
     private val cover: String? = null,
@@ -54,24 +51,27 @@ class MangaDto(
     fun toSManga() = SManga.create().apply {
         url = slug
         title = this@MangaDto.title
-        thumbnail_url = cover
+        thumbnailUrl = cover
+        memo = buildJsonObject {
+            put("id", id)
+        }
     }
 
     fun toSMangaDetails() = toSManga().apply {
         author = authors?.joinToString { it.name }?.ifEmpty { null }
-        genre = listOfNotNull(type?.name, demography?.name).plus(genres.orEmpty().map { it.name }).joinToString().ifEmpty { null }
+        genre = listOfNotNull(type?.name, demography?.name).plus(this@MangaDto.genres.orEmpty().map { it.name }).joinToString().ifEmpty { null }
         status = when (this@MangaDto.status?.slug) {
-            "ongoing" -> SManga.ONGOING
-            "completed" -> SManga.COMPLETED
-            "hiatus" -> SManga.ON_HIATUS
-            "cancelled" -> SManga.CANCELLED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            "hiatus" -> SManga.Status.ON_HIATUS
+            "cancelled" -> SManga.Status.CANCELLED
+            else -> SManga.Status.UNKNOWN
         }
         description = MarkdownDescription.Builder()
             .rating(ratingAvg)
             .info(year?.toString())
             .description(synopsis)
-            .altTitles(altTitles.orEmpty(), "Títulos alternativos")
+            .altTitles(this@MangaDto.altTitles.orEmpty(), "Títulos alternativos")
             .build()
     }
 }
@@ -92,39 +92,29 @@ class FiltersDto(
 )
 
 @Serializable
-class ChapterListDto(
-    val chapters: List<ChapterDto>,
-    val hasMore: Boolean,
-)
+class ChapterListDto(val chapters: List<ChapterDto>)
 
 @Serializable
 class ChapterDto(
     val id: String,
     private val number: String,
-    private val title: String? = null,
     private val publishedAt: String? = null,
     private val createdAt: String? = null,
     private val group: TaxonomyDto? = null,
 ) {
     fun toSChapter() = SChapter.create().apply {
         url = id
-        name = title?.ifBlank { null } ?: "Capítulo $number"
-        chapter_number = number.toFloatOrNull() ?: -1f
+        // The site lists chapters by number; their titles mostly repeat the series title
+        name = "Capítulo ${this@ChapterDto.number}"
+        chapterNumber = this@ChapterDto.number.toFloatOrNull() ?: -1f
         scanlator = group?.name
         // The newest chapters can have no publication date yet
-        date_upload = Instant.tryParse(publishedAt ?: createdAt)
+        dateUpload = Instant.tryParse(publishedAt ?: createdAt)
     }
 }
 
 @Serializable
-class ReaderDto(
-    val pages: List<String>,
-    val imageSigs: Map<String, String> = emptyMap(),
-    val manga: ReaderMangaDto,
-)
+class LinkedDataDto(val isPartOf: LinkedDataSeriesDto? = null)
 
 @Serializable
-class ReaderChaptersDto(val allChapters: List<ChapterDto>)
-
-@Serializable
-class ReaderMangaDto(val slug: String)
+class LinkedDataSeriesDto(val url: String)

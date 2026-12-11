@@ -20,8 +20,10 @@
     const count = list.children.length;
     const slot = list.children[index];
     if (!slot) return { count };
+    // Page images, without the image the reader lays over each page.
     const images = [...slot.querySelectorAll('img')].filter(
         (image) =>
+            !image.hasAttribute('srcset') &&
             /\.procomic\.im\/(i\/|chapters\/|api\/cdn-image\?)/.test(image.src) &&
             image.checkVisibility({ visibilityProperty: true, opacityProperty: true }),
     );

@@ -7,14 +7,14 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
@@ -28,6 +28,8 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Response
+import java.io.IOException
 import kotlin.time.Clock
 
 abstract class MangaKSource :
@@ -35,60 +37,59 @@ abstract class MangaKSource :
     ConfigurableSource {
 
     override val supportsFilterFetching = true
+    override val supportsRelatedMangas = true
     protected open val apiUrl: String
         get() = "https://api." + baseUrl.toHttpUrl().host
 
     protected open val preferences: SharedPreferences by getPreferencesLazy()
 
-    // Failed qvzr images are retried on the fallback host, like the site's reader
-    private val imageFallbackInterceptor = Interceptor { chain ->
+    // qvzr image retries in the site reader's order
+    private fun imageRetryInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val response = chain.proceed(request)
+        if (!request.url.host.matches(IMAGE_RETRY_HOST_REGEX)) return chain.proceed(request)
 
-        if (!response.isSuccessful && request.url.host.matches(IMAGE_FALLBACK_REGEX)) {
+        val urls = listOf(
+            request.url,
+            request.url.newBuilder().setQueryParameter("v", "1").build(),
+            request.url.newBuilder().host(FALLBACK_IMAGE_HOST).build(),
+        )
+        for (url in urls.dropLast(1)) {
+            val response = try {
+                chain.proceed(request.newBuilder().url(url).build())
+            } catch (e: IOException) {
+                if (chain.call().isCanceled()) throw e
+                continue
+            }
+            if (response.isSuccessful) return response
             response.close()
-            val newUrl = request.url.newBuilder().host(FALLBACK_IMAGE_HOST).build()
-            return@Interceptor chain.proceed(request.newBuilder().url(newUrl).build())
         }
-
-        response
+        return chain.proceed(request.newBuilder().url(urls.last()).build())
     }
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this.addInterceptor(imageFallbackInterceptor)
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this.addInterceptor(::imageRetryInterceptor)
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = "$apiUrl/titles/search".toHttpUrl().newBuilder().apply {
-            addQueryParameter("sort", SORT_POPULAR)
-            addQueryParameter("window", WINDOW_WEEK)
+            addQueryParameter("sort", SORT_VIEWS_TODAY)
             addQueryParameter("page", page.toString())
             addQueryParameter("limit", DEFAULT_PAGE_LIMIT)
-
-            val blacklist = getBlacklist()
-            if (blacklist.isNotEmpty()) {
-                addQueryParameter("exclude", blacklist.joinToString(","))
-            }
+            addExcludedGenres()
         }.build()
 
-        val response = client.get(url, Fetch.XHR)
-        val dto = response.parseAs<SearchResponseDto>()
-        return MangasPage(dto.data.items.map { it.toSManga() }, dto.data.pagination.hasNext)
+        val data = client.get(url, Fetch.XHR).parseAs<DataDto<SearchDataDto>>().data
+        return MangasPage(data.items.map { it.toSManga() }, data.pagination.hasNext)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = "$apiUrl/titles/search".toHttpUrl().newBuilder().apply {
             addQueryParameter("sort", SORT_LATEST)
             addQueryParameter("page", page.toString())
             addQueryParameter("limit", DEFAULT_PAGE_LIMIT)
-
-            val blacklist = getBlacklist()
-            if (blacklist.isNotEmpty()) {
-                addQueryParameter("exclude", blacklist.joinToString(","))
-            }
+            addExcludedGenres()
         }.build()
 
-        val response = client.get(url, Fetch.XHR)
-        val dto = response.parseAs<SearchResponseDto>()
-        return MangasPage(dto.data.items.map { it.toSManga() }, dto.data.pagination.hasNext)
+        val data = client.get(url, Fetch.XHR).parseAs<DataDto<SearchDataDto>>().data
+        return MangasPage(data.items.map { it.toSManga() }, data.pagination.hasNext)
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -97,14 +98,11 @@ abstract class MangaKSource :
             addQueryParameter("limit", DEFAULT_PAGE_LIMIT)
 
             if (query.isNotBlank()) {
-                val filteredQuery = query.filter { it.isLetterOrDigit() || it == ' ' }
-                    .trim()
-                    .take(QUERY_LENGTH_LIMIT)
-                addQueryParameter("q", filteredQuery)
+                addQueryParameter("q", query.trim().take(QUERY_LENGTH_LIMIT))
             }
 
             val includedGenres = mutableListOf<String>()
-            val excludedGenres = getBlacklist().toMutableSet()
+            val excludedGenres = getExcludedGenres().toMutableSet()
 
             filters.forEach { filter ->
                 when (filter) {
@@ -120,14 +118,14 @@ abstract class MangaKSource :
                             }
                         }
                     }
-                    is SortFilter -> if (filter.selected.isNotBlank()) addQueryParameter("sort", filter.selected)
-                    is ContentRatingFilter -> if (filter.selected.isNotBlank()) addQueryParameter("content_rating", filter.selected)
-                    is StatusFilter -> if (filter.selected.isNotBlank()) addQueryParameter("status", filter.selected)
-                    is TypeFilter -> if (filter.selected.isNotBlank()) addQueryParameter("type", filter.selected)
-                    is DemographicFilter -> if (filter.selected.isNotBlank()) addQueryParameter("demographic", filter.selected)
-                    is FormatFilter -> if (filter.selected.isNotBlank()) addQueryParameter("format", filter.selected)
-                    is TagFilter -> if (filter.state.isNotBlank()) addQueryParameter("tag", filter.state.toTagSlug())
-                    is AuthorFilter -> if (filter.state.isNotBlank()) addQueryParameter("author", filter.state)
+                    is SortFilter -> filter.selected?.let { addQueryParameter("sort", it) }
+                    is ContentRatingFilter -> filter.selected?.let { addQueryParameter("content_rating", it) }
+                    is StatusFilter -> filter.selected?.let { addQueryParameter("status", it) }
+                    is TypeFilter -> filter.selected?.let { addQueryParameter("type", it) }
+                    is DemographicFilter -> filter.selected?.let { addQueryParameter("demographic", it) }
+                    is FormatFilter -> filter.selected?.let { addQueryParameter("format", it) }
+                    is TagFilter -> if (filter.state.isNotBlank()) addQueryParameter("tag", filter.state.toSlug())
+                    is AuthorFilter -> if (filter.state.isNotBlank()) addQueryParameter("author", filter.state.toSlug())
                     is MinChapterFilter -> if (filter.state.isNotBlank()) addQueryParameter("min_ch", filter.state)
                     is MaxChapterFilter -> if (filter.state.isNotBlank()) addQueryParameter("max_ch", filter.state)
                     else -> {}
@@ -138,31 +136,24 @@ abstract class MangaKSource :
             if (excludedGenres.isNotEmpty()) addQueryParameter("exclude", excludedGenres.joinToString(","))
         }.build()
 
-        val response = client.get(url, Fetch.XHR)
-        val dto = response.parseAs<SearchResponseDto>()
-        return MangasPage(dto.data.items.map { it.toSManga() }, dto.data.pagination.hasNext)
+        val data = client.get(url, Fetch.XHR).parseAs<DataDto<SearchDataDto>>().data
+        return MangasPage(data.items.map { it.toSManga() }, data.pagination.hasNext)
     }
 
     // Entries migrated from MangaBuddy keep their old "#id" suffix
-    override fun getMangaUrl(manga: SManga): String {
-        val path = manga.url.substringBefore("#")
-        // `path` may be relative or already absolute depending on the API response,
-        // so resolve it against baseUrl instead of blindly concatenating.
-        return baseUrl.toHttpUrl().resolve(path)?.toString() ?: (baseUrl + path)
-    }
+    override fun getMangaUrl(manga: SManga): String = baseUrl.toHttpUrl().resolve(manga.url)!!
+        .newBuilder().fragment(null).build().toString()
 
-    // `chapter.url` may be relative or already absolute depending on the API response,
-    // so resolve it against baseUrl instead of blindly concatenating.
-    override fun getChapterUrl(chapter: SChapter): String = baseUrl.toHttpUrl().resolve(chapter.url)?.toString() ?: (baseUrl + chapter.url)
+    override fun getChapterUrl(chapter: SChapter): String = baseUrl.toHttpUrl().resolve(chapter.url)!!.toString()
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
         val slug = url.pathSegments.first().ifEmpty { return null }
         val titleUrl = baseUrl.toHttpUrl().newBuilder().addPathSegment(slug).build()
-        return fetchTitle(titleUrl.toString())?.toSManga(includeTags = includeTags)?.apply { initialized = true }
+        return fetchTitle(titleUrl.toString())?.toSManga(includeTags)?.apply { initialized = true }
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -182,7 +173,7 @@ abstract class MangaKSource :
             null
         }
 
-        SMangaUpdate(title?.await()?.toSManga(manga.url, includeTags) ?: manga, chapterList?.await() ?: chapters)
+        SMangaUpdate(title?.await()?.toSManga(includeTags, manga.url) ?: manga, chapterList?.await() ?: chapters)
     }
 
     private suspend fun fetchTitle(url: String): InitialMangaDto? = client.get(url, Fetch.DOCUMENT)
@@ -195,7 +186,19 @@ abstract class MangaKSource :
             // The chapter list is cached at the edge for a day
             addQueryParameter("cv", Clock.System.now().toEpochMilliseconds().toString())
         }.build()
-        return client.get(url, Fetch.XHR).parseAs<ChapterListResponseDto>().data.chapters.map { it.toSChapter() }
+        return client.get(url, Fetch.XHR).parseAs<DataDto<ChapterDataDto>>().data.chapters.map { it.toSChapter() }
+    }
+
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
+        val id = manga.memo["id"]?.stringOrNull
+            ?: fetchTitle(getMangaUrl(manga))?.id
+            ?: throw Exception("Could not find manga details")
+        val url = "$apiUrl/recommendations".toHttpUrl().newBuilder().apply {
+            addPathSegment(id)
+            addExcludedGenres()
+        }.build()
+
+        return client.get(url, Fetch.XHR).parseAs<DataDto<List<MangaItemDto>>>().data.map { it.toSManga() }
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
@@ -215,7 +218,7 @@ abstract class MangaKSource :
     override suspend fun fetchFilterData(): JsonElement = client.get("$apiUrl/genres", Fetch.XHR).parseAs<JsonElement>()
 
     override fun getFilterList(data: JsonElement?): FilterList {
-        val genres = getGenreList(data, getBlacklist())
+        val genres = getGenreList(data, getExcludedGenres())
 
         val filters = mutableListOf<Filter<*>>(
             SortFilter(),
@@ -237,9 +240,18 @@ abstract class MangaKSource :
         return FilterList(filters)
     }
 
-    private fun String.toTagSlug() = lowercase().replace(TAG_SLUG_DROP_REGEX, "").trim().replace(WHITESPACE_REGEX, "-")
+    // The site's author and tag params are lowercase slugs: uppercase or spaces make the
+    // backend ignore the filter and return the whole catalogue.
+    private fun String.toSlug() = lowercase().replace(SLUG_DROP_REGEX, "").trim().replace(WHITESPACE_REGEX, "-")
 
-    private fun getBlacklist(): Set<String> = preferences.getStringSet(PREF_BLACKLIST_KEY, emptySet()) ?: emptySet()
+    private fun getExcludedGenres(): Set<String> = preferences.getStringSet(PREF_EXCLUDED_GENRES_KEY, emptySet()) ?: emptySet()
+
+    private fun HttpUrl.Builder.addExcludedGenres() {
+        val excludedGenres = getExcludedGenres()
+        if (excludedGenres.isNotEmpty()) {
+            addQueryParameter("exclude", excludedGenres.joinToString(","))
+        }
+    }
 
     protected open val includeTags: Boolean
         get() = preferences.getBoolean(PREF_INCLUDE_TAGS_KEY, PREF_INCLUDE_TAGS_DEFAULT)
@@ -253,9 +265,9 @@ abstract class MangaKSource :
         }.let(screen::addPreference)
 
         val genres = getFilterList().firstInstanceOrNull<GenreList>()?.state.orEmpty()
-        val blacklistPref = MultiSelectListPreference(screen.context).apply {
-            key = PREF_BLACKLIST_KEY
-            title = "Global Genre Blacklist"
+        MultiSelectListPreference(screen.context).apply {
+            key = PREF_EXCLUDED_GENRES_KEY
+            title = "Excluded genres"
             summary = if (genres.isEmpty()) {
                 "Open search filters in the browse screen once to load and sync genres."
             } else {
@@ -264,23 +276,22 @@ abstract class MangaKSource :
             entries = genres.map { it.name }.toTypedArray()
             entryValues = genres.map { it.value }.toTypedArray()
             setDefaultValue(emptySet<String>())
-        }
-        screen.addPreference(blacklistPref)
+        }.let(screen::addPreference)
     }
 
     companion object {
-        private const val PREF_BLACKLIST_KEY = "pref_blacklist"
+        private const val PREF_EXCLUDED_GENRES_KEY = "pref_blacklist"
         private const val PREF_INCLUDE_TAGS_KEY = "pref_include_tags"
-        private const val PREF_INCLUDE_TAGS_DEFAULT = true
+
+        private const val PREF_INCLUDE_TAGS_DEFAULT = false
         private const val FALLBACK_IMAGE_HOST = "rx.rzyn.net"
         private const val DEFAULT_PAGE_LIMIT = "24"
         private const val QUERY_LENGTH_LIMIT = 50
-        private const val SORT_POPULAR = "popular"
+        private const val SORT_VIEWS_TODAY = "views_today"
         private const val SORT_LATEST = "latest"
-        private const val WINDOW_WEEK = "week"
 
-        private val IMAGE_FALLBACK_REGEX = """rx\.qvzr[a-z]\.org""".toRegex()
-        private val TAG_SLUG_DROP_REGEX = """[^a-z0-9\s-]""".toRegex()
+        private val IMAGE_RETRY_HOST_REGEX = """rx\.qvzr[a-z]\.org""".toRegex()
+        private val SLUG_DROP_REGEX = """[^a-z0-9\s-]""".toRegex()
         private val WHITESPACE_REGEX = """\s+""".toRegex()
     }
 }

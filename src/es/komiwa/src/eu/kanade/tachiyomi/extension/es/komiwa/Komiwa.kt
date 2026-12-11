@@ -1,36 +1,48 @@
 package eu.kanade.tachiyomi.extension.es.komiwa
 
 import android.util.Base64
+import android.webkit.WebResourceResponse
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.InjectionEvent
+import keiyoushi.utils.WebViewTimeoutException
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getString
+import keiyoushi.utils.getStringOrNull
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.runWebView
 import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import kotlin.math.absoluteValue
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class Komiwa : KeiSource() {
 
     private val host get() = baseUrl.toHttpUrl().host.removePrefix("www.")
 
-    override suspend fun getPopularManga(page: Int) = fetchCatalog(CatalogBodyDto(page, PAGE_SIZE, "views", "desc"))
+    private var saltCache: Pair<String, String>? = null
 
-    override suspend fun getLatestUpdates(page: Int) = fetchCatalog(CatalogBodyDto(page, PAGE_SIZE, "updatedAt", "desc"))
+    override suspend fun getPopularMangaList(page: Int) = fetchCatalog(CatalogBodyDto(page, PAGE_SIZE, "views", "desc"))
+
+    override suspend fun getLatestMangaList(page: Int) = fetchCatalog(CatalogBodyDto(page, PAGE_SIZE, "updatedAt", "desc"))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val sort = filters.firstInstanceOrNull<SortFilter>()
@@ -80,58 +92,97 @@ abstract class Komiwa : KeiSource() {
         if (url.host.removePrefix("www.") != host || segments.size != 2) return null
         val slug = when (segments[0]) {
             "manga" -> segments[1]
-            "chapter" -> fetchReader(segments[1]).manga.slug
+            "chapter" -> fetchChapterSeries(segments[1])
             else -> return null
         }
-        return fetchMangaPage(slug).manga.toSMangaDetails().apply { initialized = true }
+        return fetchMangaDetails(SManga(url = slug, title = ""))
     }
 
     override fun getMangaUrl(manga: SManga) = "$baseUrl/manga/${manga.url}"
 
     override fun getChapterUrl(chapter: SChapter) = "$baseUrl/chapter/${chapter.url}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val page = fetchMangaPage(manga.url)
+        val updatedManga = if (fetchDetails || manga.memo?.getStringOrNull("id") == null) {
+            fetchMangaDetails(manga)
+        } else {
+            manga
+        }
+
         return SMangaUpdate(
-            if (fetchDetails) page.manga.toSMangaDetails() else manga,
-            if (fetchChapters) fetchChapters(page.initialChapters) else chapters,
+            updatedManga,
+            if (fetchChapters) fetchChapters(updatedManga) else chapters,
         )
     }
 
-    private suspend fun fetchMangaPage(slug: String) = client.get("$baseUrl/manga/$slug", Fetch.DOCUMENT)
-        .extractNextJs<MangaPageDto> { it is JsonObject && "manga" in it && "initialChapters" in it }!!
+    private suspend fun fetchMangaDetails(manga: SManga): SManga {
+        val result = client.get("$API_URL/manga/${manga.url}", Fetch.XHR.from("/manga/${manga.url}"))
+            .parseAs<ResponseDto<MangaDto>>()
 
-    // The series page lists only the newest chapters with dates; the reader page lists every chapter, without dates
-    private suspend fun fetchChapters(initial: ChapterListDto): List<SChapter> {
-        val newest = initial.chapters.firstOrNull() ?: return emptyList()
-        if (!initial.hasMore) return initial.chapters.map { it.toSChapter() }
-        val dated = initial.chapters.associateBy { it.id }
-        return client.get("$baseUrl/chapter/${newest.id}", Fetch.DOCUMENT)
-            .extractNextJs<ReaderChaptersDto> { it is JsonObject && "allChapters" in it }!!
-            .allChapters
-            .map { (dated[it.id] ?: it).toSChapter() }
+        return result.data.toSMangaDetails()
     }
 
+    // The series page's own request for its full chapter list
+    private suspend fun fetchChapters(manga: SManga): List<SChapter> {
+        val url = API_URL.toHttpUrl().newBuilder()
+            .addPathSegments("manga/${manga.memo.getString("id")}/chapters")
+            .addQueryParameter("page", "1")
+            .addQueryParameter("limit", "99999")
+            .addQueryParameter("sort", "desc")
+            .build()
+        return client.get(url.toString(), Fetch.XHR.from(getMangaUrl(manga)))
+            .parseAs<ResponseDto<ChapterListDto>>()
+            .data.chapters.map { it.toSChapter() }
+    }
+
+    private suspend fun fetchChapterSeries(chapterId: String) = client.get("$baseUrl/chapter/$chapterId", Fetch.DOCUMENT)
+        .asJsoup()
+        .select("script[type=application/ld+json]")
+        .map { it.data().parseAs<JsonElement>() }
+        .filterIsInstance<JsonObject>()
+        .firstNotNullOf { it.parseAs<LinkedDataDto>().isPartOf }
+        .url.substringAfterLast('/')
+
+    // The site's reader decodes its pages in its own script; this reads the images it renders
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val reader = fetchReader(chapter.url)
-        return reader.pages.mapIndexed { index, url -> Page(index, imageUrl = proxyUrl(url, reader.imageSigs[url])) }
+        val origins = setOf(baseUrl)
+        val script = javaClass.getResource("/assets/pages.js")!!.readText()
+        val pages = try {
+            runWebView<List<String>>(READER_TIMEOUT) {
+                webMessageBridge(BRIDGE, origins, WORLD) { message, _ -> resolve(message.parseAs()) }
+                addJavaScriptOnEvent("($script)('$BRIDGE')", InjectionEvent.DOCUMENT_START, WORLD, origins)
+                // In place of the app's package name, which tells the site the page is open in the app
+                setOriginMatchedHeader("X-Requested-With", "", origins)
+                // A loaded pixel for each page image, which the app downloads itself
+                interceptRequest { request ->
+                    if (request.requestHeaders["Accept"]?.startsWith("image/") == true) pixel() else null
+                }
+                onReceivedError { request, error ->
+                    if (request.isForMainFrame) reject(IOException("No se pudo abrir el capítulo: ${error.errorCode}"))
+                }
+                loadUrl(getChapterUrl(chapter))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            throw e
+        } catch (e: UnsupportedOperationException) {
+            throw IOException("Actualiza Android System WebView para leer este capítulo", e)
+        } catch (e: WebViewTimeoutException) {
+            throw IOException("El capítulo no cargó a tiempo", e)
+        } catch (e: Throwable) {
+            throw IOException(e.message, e)
+        }
+        if (pages.isEmpty()) throw IOException("No se encontraron páginas en el capítulo")
+        return pages.mapIndexed { index, url -> Page(index, imageUrl = url) }
     }
 
-    // The chapter API serves placeholder pages; the reader page carries the real ones
-    private suspend fun fetchReader(chapterId: String) = client.get("$baseUrl/chapter/$chapterId", Fetch.DOCUMENT)
-        .extractNextJs<ReaderDto>()!!
-
-    // The site's reader loads every page through its image proxy, signed, on the server its script picks for the URL
-    private fun proxyUrl(url: String, signature: String?): String {
-        val encoded = Base64.encodeToString(url.toByteArray(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-        val server = IMAGE_SERVERS[(url.hashCode().toLong().absoluteValue % IMAGE_SERVERS.size).toInt()]
-        return "$server/v/$encoded" + signature?.let { "?s=$it" }.orEmpty()
-    }
+    private fun pixel() = WebResourceResponse("image/gif", null, ByteArrayInputStream(PIXEL))
 
     override val supportsFilterFetching = true
 
@@ -158,11 +209,11 @@ abstract class Komiwa : KeiSource() {
         private const val API_URL = "https://b78sk.komiwa.net"
         private const val PAGE_SIZE = 24
         private val LIST_PATHS = setOf("genero", "tipo", "demografia")
-        private val IMAGE_SERVERS = listOf(
-            "https://e5d7.komiwa.net",
-            "https://h9s2.komiwa.net",
-            "https://n7t9.komiwa.net",
-            "https://x4v1.komiwa.net",
-        )
+        private const val BRIDGE = "komiwaReader"
+        private const val WORLD = "komiwa"
+        private val READER_TIMEOUT = 30.seconds
+
+        // A 1x1 transparent GIF, served for the reader's images instead of downloading them
+        private val PIXEL = Base64.decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", Base64.DEFAULT)
     }
 }

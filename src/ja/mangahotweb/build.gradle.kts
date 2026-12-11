@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "MangaHot WEB"
-    versionCode = 1
+    versionCode = 2
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
 
     source {
         name = "マンガほっと"
